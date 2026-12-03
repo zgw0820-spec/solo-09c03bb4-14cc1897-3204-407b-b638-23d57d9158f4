@@ -47,12 +47,13 @@ docker compose up --build
 因此提供两条本机路径：
 
 ```bash
-# 一次性自测：语法检查 + pytest API 测试 + 宿主 GCC12 矩阵
+# 一次性自测：语法检查 + pytest API 测试 + 长历史领活自测 + 宿主 GCC12 矩阵
 # + 若存在真实 Debian11 GCC10 工具链则额外跑 Debian11 矩阵
 bash scripts/selfcheck.sh
 
-# 完整端到端：启动真实 uvicorn + 两个真实 agent 进程（HTTP 全链路，26 项断言）
+# 完整端到端：启动真实 uvicorn + 两个真实 agent 进程（HTTP 全链路，32 项断言，含租约重派演练）
 .venv/bin/python scripts/e2e_smoke.py        # 依赖见 web/requirements.txt + pytest/httpx
+python3 scripts/claim_selftest.py             # 长历史领活/租约重派/迟到回传自测（默认 2 万轮历史）
 
 # 交互式本地演示（网页 + 两个工作器，Ctrl-C 停止）
 bash scripts/run_local_demo.sh 8000
@@ -83,7 +84,7 @@ web/
     artifacts.py               # 双端通过后生成自包含验证源码包 tar.gz
     schemas.py                # 请求模型
     static/                   # index.html + app.js + style.css（原生 JS，无 CDN 依赖）
-  tests/test_api.py           # 7 个 TestClient 用例（门禁/轮次隔离/延迟/串轮防护）
+  tests/test_api.py           # 11 个 TestClient 用例（门禁/轮次隔离/延迟/串轮/并发认领/租约重派与迟到防护）
 worker/
   Dockerfile                  # ARG BASE_IMAGE=debian:11|debian:12，装 gcc/libc6-dev/python3
   agent.py                    # 工作器代理：注册/心跳/认领/开工/回传（纯标准库，Py3.9+）
@@ -95,8 +96,9 @@ candidates/
   gw-inspect-v3-boundary-bug/ # 候选3：磁盘 90% 边界判断 bug，两侧样例均失败
 scripts/
   fetch_deb11_toolchain.py     # 本机真实 Debian11 GCC10 工具链解包辅助
-  selfcheck.sh                 # 交付前一键自测
-  e2e_smoke.py                 # 真实进程全链路 E2E（26 项断言，产出 docs/e2e-report.json）
+  selfcheck.sh                 # 交付前一键自测（含领活自测）
+  e2e_smoke.py                 # 真实进程全链路 E2E（32 项断言，产出 docs/e2e-report.json）
+  claim_selftest.py            # 长历史领活/租约重派/迟到回传自测（产出 docs/claim-selftest-report.json）
   run_local_demo.sh            # 无 Docker 本地起整套演示
 docs/SELFTEST.md               # 实现说明、实测记录与未完成项
 ```
@@ -148,8 +150,32 @@ docs/SELFTEST.md               # 实现说明、实测记录与未完成项
 - 工作器结果必须带匹配的 `round_id/profile/job_id`，串轮结果返回 409 拒绝入库；
 - 候选结论只由**该轮两个 Job** 计算：两 Job 终态且 `ok=true` → `compatible`；
   任一失败 → `incompatible` 并汇总失败原因；未终态 → `running`；
-- 下载端点只认 URL 中的 `round_id`：旧轮通过、其它候选通过都不能让新轮/未通过候选放行；
-- 工作器认领有租约超时（240s，重试 3 次）与 FIFO 队列；工作器 45s 无心跳判定离线。
+- 下载端点只认 URL 中的 `round_id`：旧轮通过、其它候选通过都不能让新轮/未通过候选放行。
+
+## 领活队列、租约与尝试次数
+
+- **与历史规模无关**：每个 profile 一条按“最初入队序号”排序的就绪队列
+  （`store.py` 内 `self._queues` 堆 + `job_id` 索引）。空轮询和领取下一项只看队列头，
+  不扫描历史轮次；历史轮次仍可通过 `/api/rounds`、`/api/rounds/{rid}`、`/api/state` 查询。
+  `GET /api/state` 的 `queue` 字段给出各 profile 就绪数/在租数与租约参数。
+- **派发顺序**：各 Debian 版本各自严格按创建顺序（最初排队位置）派发；认领在
+  Store 锁内完成“出队 + 状态迁移 + attempts 自增”，并发认领时一笔尝试只有一个赢家。
+- **租约**：认领后超过 `LEASE_TIMEOUT_SECONDS`（默认 240s，可用同名环境变量调整）未回传即到期。
+  到期时未用完尝试次数的任务按**最初排队位置**重新参与认领（不是插到队尾）；
+  已用完 `MAX_CLAIM_ATTEMPTS`（默认 3）次的任务记为失败，结果中写明“租约超时且已用完次数”，
+  该轮判定随之变为不兼容、下载保持锁定。
+- **迟到请求防护**：每次认领签发不可猜测的 `claim_token`；`/api/worker/start` 与
+  `/api/worker/result` 必须携带匹配的 `job_id + worker_id + claim_token`。租约过期/重派后旧凭证
+  立即作废，旧工作器的迟到开工与迟到结果返回 409，不改变任务进度、判定或下载资格；
+  同一终态尝试的网络重试（同凭证）幂等返回 200 且不改写结果。
+- 工作器页面矩阵展示每项的**归属工作器**与**尝试次数**（`attempts / max_attempts`），
+  以及租约超时导致的失败标记。工作器 45s 无心跳判定离线。
+
+工作器 API 载荷相应调整（`worker/agent.py` 已适配）：
+
+- `POST /api/worker/claim` → `{job: {..., attempt, max_attempts, claim_token, ...}}` 或 `{job:null}`
+- `POST /api/worker/start` `{"job_id","worker_id","claim_token"}`
+- `POST /api/worker/result` 结果体需带 `claim_token`（与 `worker_id` 一起校验）
 
 ## 已知限制 / 未完成项
 

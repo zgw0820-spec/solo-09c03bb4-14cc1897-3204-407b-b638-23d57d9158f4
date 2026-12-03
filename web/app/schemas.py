@@ -24,6 +24,7 @@ class JobDelayRequest(BaseModel):
 class StartRequest(BaseModel):
     job_id: str
     worker_id: str = "unknown-worker"
+    claim_token: str = ""
 
 
 class WorkerInfo(BaseModel):

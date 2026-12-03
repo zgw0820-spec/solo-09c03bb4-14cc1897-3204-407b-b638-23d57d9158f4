@@ -14,17 +14,17 @@ else
 fi
 echo "==> 使用 Python: $PY ($($PY --version 2>&1))"
 
-echo "==> [1/6] Python 语法编译检查（web / worker / scripts）"
+echo "==> [1/7] Python 语法编译检查（web / worker / scripts）"
 $PY -m py_compile \
   web/app/*.py web/tests/*.py \
   worker/agent.py worker/runner.py \
   scripts/e2e_smoke.py scripts/fetch_deb11_toolchain.py
 echo "    py_compile OK"
 
-echo "==> [2/6] Shell 脚本语法检查"
+echo "==> [2/7] Shell 脚本语法检查"
 for s in scripts/*.sh; do bash -n "$s" && echo "    bash -n $s OK"; done
 
-echo "==> [3/6] docker-compose.yml YAML 解析"
+echo "==> [3/7] docker-compose.yml YAML 解析"
 $PY - <<'PYEOF'
 import sys
 try:
@@ -40,7 +40,7 @@ assert doc["services"]["worker-deb12"]["build"]["args"]["BASE_IMAGE"] == "debian
 print("    compose 服务:", services)
 PYEOF
 
-echo "==> [4/6] FastAPI API 测试（pytest + TestClient）"
+echo "==> [4/7] FastAPI API 测试（pytest + TestClient）"
 if $PY -c "import pytest, fastapi, httpx" 2>/dev/null; then
   (cd web && "$PY" -m pytest tests/test_api.py -q)
 else
@@ -80,10 +80,13 @@ PYEOF
   return $fail
 }
 
-echo "==> [5/6] 宿主 Debian12 GCC 矩阵（gcc）"
+echo "==> [5/7] 宿主 Debian12 GCC 矩阵（gcc）"
 run_matrix debian12 gcc /tmp/gsb-results/host-deb12 || true
 
-echo "==> [6/6] Debian 11 真实 GCC10 工具链矩阵（若已准备）"
+echo "==> [6/7] 领活队列自测（长历史下的领取/租约重派/迟到回传）"
+$PY scripts/claim_selftest.py --history "${CLAIM_HISTORY:-20000}"
+
+echo "==> [7/7] Debian 11 真实 GCC10 工具链矩阵（若已准备）"
 DEB11_CC="${DEB11_CC:-/tmp/gsb-dl/deb11-root/deb11-gcc}"
 SELFCHECK_FAIL=0
 if [ -x "$DEB11_CC" ]; then

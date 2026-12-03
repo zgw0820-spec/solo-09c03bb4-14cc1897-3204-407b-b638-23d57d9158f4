@@ -168,9 +168,11 @@ async def worker_claim(request: Request) -> Dict[str, Any]:
 @app.post("/api/worker/start")
 async def worker_start(request: Request) -> Dict[str, Any]:
     body = await request.json()
-    ok = store.start_job(body.get("job_id", ""), body.get("worker_id", "unknown-worker"))
+    ok, msg = store.start_job(body.get("job_id", ""),
+                              body.get("worker_id", "unknown-worker"),
+                              body.get("claim_token", ""))
     if not ok:
-        raise HTTPException(404, f"任务不存在: {body.get('job_id')}")
+        raise HTTPException(409 if "拒绝" in msg else 404, msg)
     return {"ok": True}
 
 
@@ -183,8 +185,10 @@ async def worker_result(request: Request) -> Dict[str, Any]:
         raise HTTPException(400, f"结果不是合法 JSON: {exc}")
     ok, msg = store.submit_result(result)
     if not ok:
-        raise HTTPException(409 if "不一致" in msg or "拒绝" in msg else 404, msg)
-    return {"ok": True}
+        if "未知" in msg:
+            raise HTTPException(404, msg)
+        raise HTTPException(409, msg)
+    return {"ok": True, "detail": msg}
 
 
 @app.get("/api/openapi.json", include_in_schema=False)

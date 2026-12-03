@@ -327,7 +327,7 @@ function renderMatrix(round) {
   wrap.hidden = false;
 
   const sig = round.id + '|' + round.candidate_ids.join(',') + '|'
-    + round.jobs.map((j) => `${j.id}:${j.status}:${j.result ? (j.result.ok ? 'P' : 'F') + JSON.stringify(j.result.counts || {}) : '-'}:${j.delay_seconds}`).join(';')
+    + round.jobs.map((j) => `${j.id}:${j.status}:${j.attempts}:${j.claimed_by}:${j.finish_reason}:${j.result ? (j.result.ok ? 'P' : 'F') + JSON.stringify(j.result.counts || {}) : '-'}:${j.delay_seconds}`).join(';')
     + '|' + Object.values(round.verdicts).map((v) => v.state).join(',');
   if (sig === matrixSig) return; // 状态无变化，保留 DOM（含正在输入的延迟框）
   matrixSig = sig;
@@ -394,6 +394,7 @@ function statusChip(job) {
 
 function renderTrialCell(job) {
   const res = job.result;
+  const maxAttempts = job.max_attempts || 3;
   let meta = '';
   if (res) {
     const gccVer = res.gcc && res.gcc.version ? res.gcc.version : '';
@@ -403,6 +404,12 @@ function renderTrialCell(job) {
   } else if (job.claimed_by) {
     meta = `<span class="trial-meta">工作器 ${escapeHtml(job.claimed_by)}</span>`;
   }
+  // 任务归属与尝试次数：任何状态都展示，便于核对重派/迟到回传
+  const owner = job.claimed_by
+    ? `归属 <code>${escapeHtml(job.claimed_by)}</code>` : '未归属';
+  const attemptsTag = `<span class="trial-meta trial-attempts" title="${job.finish_reason === 'lease_timeout' ? '租约超时且尝试次数用尽' : '已认领次数 / 上限'}">尝试 ${job.attempts ?? 0}/${maxAttempts}</span>`;
+  const failTag = job.finish_reason === 'lease_timeout'
+    ? '<span class="trial-delay-tag trial-lease">租约超时·判定失败</span>' : '';
   const delayTag = job.delay_seconds > 0
     ? `<span class="trial-delay-tag" title="${escapeHtml(res && res.delay_note ? res.delay_note : '')}">🐢 延迟 +${job.delay_seconds}s</span>` : '';
 
@@ -427,7 +434,8 @@ function renderTrialCell(job) {
   if (res) details = renderLogs(job, res);
 
   return `<div class="trial-cell">
-    <div class="trial-top">${statusChip(job)}${delayTag}${meta}</div>
+    <div class="trial-top">${statusChip(job)}${delayTag}${failTag}${meta}</div>
+    <div class="trial-owner">${owner} · ${attemptsTag}</div>
     ${delayEditor}
     ${reasonsBox}
     ${details}

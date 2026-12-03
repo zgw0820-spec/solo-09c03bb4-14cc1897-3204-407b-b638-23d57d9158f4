@@ -155,6 +155,8 @@ def main() -> int:
             "CANDIDATES_DIR": str(ROOT / "candidates"),
             "PYTHONUNBUFFERED": "1",
             "PYTHONPATH": str(WEB_DIR),
+            # 缩短租约，便于在 E2E 中真实演练“到期重派”而不等 240s
+            "LEASE_TIMEOUT_SECONDS": "6",
         })
         server = start_process(
             [py, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
@@ -177,25 +179,21 @@ def main() -> int:
         env12 = dict(common_env, PROFILE="debian12", WORKER_ID="e2e-deb12", CC="gcc")
         env11 = dict(common_env, PROFILE="debian11", WORKER_ID="e2e-deb11",
                      CC=args.deb11_cc if deb11_real else "gcc")
+        # debian11 先不启动：稍后在“租约重派”场景中再拉起来接手
         agent12 = start_process([py, str(WORKER_DIR / "agent.py")], env12, log_dir / "worker-deb12.log")
-        agent11 = start_process([py, str(WORKER_DIR / "agent.py")], env11, log_dir / "worker-deb11.log")
+        agent11 = None
 
-        def workers_ready() -> Optional[Dict[str, Any]]:
+        def deb12_ready() -> Optional[Dict[str, Any]]:
             _, st = http("GET", f"{base}/api/state")
             ws = {w["profile"]: w for w in st.get("workers", [])}
-            if "debian11" in ws and "debian12" in ws and all(w["online"] for w in ws.values()):
+            if "debian12" in ws and ws["debian12"]["online"]:
                 return st
             return None
 
-        st = wait_until(workers_ready, timeout=40, interval=1, what="两个工作器注册并心跳在线")
-        g11 = next(w for w in st["workers"] if w["profile"] == "debian11")["gcc"]["version"]
+        st = wait_until(deb12_ready, timeout=40, interval=1, what="Debian 12 工作器注册并心跳在线")
         g12 = next(w for w in st["workers"] if w["profile"] == "debian12")["gcc"]["version"]
-        report.check("两个 Debian 工作器注册在线并上报 GCC 版本", True,
-                     f"deb11={g11[:60]} | deb12={g12[:60]}")
-        if deb11_real:
-            report.check("Debian 11 工作器使用真实 bullseye GCC 10 工具链",
-                         "10.2" in g11 or "10." in g11, g11)
-        else:
+        report.check("Debian 12 工作器注册在线并上报 GCC 版本", True, g12[:60])
+        if not deb11_real:
             report.check("Debian 11 真实工具链可用（否则该侧仅宿主 GCC 代跑）", False,
                          f"未找到包装器 {args.deb11_cc}")
 
@@ -214,6 +212,43 @@ def main() -> int:
             _, data = http("GET", f"{base}/api/rounds/{rid1}")
             rnd = data["round"]
             return rnd if rnd["status"] == "done" else None
+
+        # debian11 工作器拉起前，先由本脚本“顶替”工作器领走 R1 的第一笔任务但不回传，
+        # 让租约到期后按最初排队位置重新派发；随后真实 debian11 agent 接手并跑完。
+        ghost = http("POST", f"{base}/api/worker/claim",
+                     {"profile": "debian11", "worker_id": "ghost-deb11"})[1]["job"]
+        report.check("R1 的 debian11 首笔任务先被失联工作器领走（模拟租约到期前掉线）",
+                     ghost is not None and ghost["attempt"] == 1,
+                     f"job={ghost['job_id'] if ghost else None}")
+        # 等过租约（web 侧 LEASE_TIMEOUT_SECONDS=6），失联工作器的迟到结果必须被拒
+        time.sleep(7)
+        try:
+            http("POST", f"{base}/api/worker/result", {
+                "job_id": ghost["job_id"], "round_id": ghost["round_id"],
+                "candidate_id": ghost["candidate"]["id"], "profile": "debian11",
+                "worker_id": "ghost-deb11", "claim_token": ghost["claim_token"], "ok": True,
+                "counts": {"total": 9, "passed": 9, "failed": 0, "skipped": 0},
+                "failure_reasons": [],
+            })
+            late_ghost_code = 200
+        except HttpError as exc:
+            late_ghost_code = exc.status
+        report.check("失联工作器的迟到结果被拒(409)",
+                     late_ghost_code == 409, f"code={late_ghost_code}")
+        # 租约已到期，真实 debian11 工作器此时接手重派的任务
+        agent11 = start_process([py, str(WORKER_DIR / "agent.py")], env11, log_dir / "worker-deb11.log")
+
+        def deb11_ready() -> Optional[Dict[str, Any]]:
+            _, stx = http("GET", f"{base}/api/state")
+            return stx if any(w["profile"] == "debian11" and w["online"]
+                              for w in stx["workers"]) else None
+
+        st2 = wait_until(deb11_ready, timeout=40, interval=1, what="Debian 11 工作器注册并心跳在线")
+        g11 = next(w for w in st2["workers"] if w["profile"] == "debian11")["gcc"]["version"]
+        report.check("Debian 11 工作器注册在线并上报 GCC 版本", True, g11[:60])
+        if deb11_real:
+            report.check("Debian 11 工作器使用真实 bullseye GCC 10 工具链",
+                         "10." in g11, g11)
 
         r1done = wait_until(round_done, timeout=180, interval=1, what=f"轮次 {rid1} 全部终态")
         report.check("R1 六项试跑全部执行完毕（含单项延迟）",
@@ -310,6 +345,52 @@ def main() -> int:
             http("GET", f"{base}/api/rounds/{rid2}")[1]), timeout=120, what=f"R2 {rid2} 完成")
         code_r2, _ = http("GET", f"{base}/api/rounds/{rid2}/candidates/{V1}/download", raw=True)
         report.check("R2 自身双端通过后 V1 下载放行(200)", code_r2 == 200, f"code={code_r2}")
+
+        # ---- R1 任务归属与尝试次数：失联工作器那笔被重派，其余各领一次 ----
+        attempts = [j["attempts"] for j in r1done["jobs"]]
+        redispatch_job = next(j for j in r1done["jobs"] if j["id"] == ghost["job_id"])
+        report.check("租约到期后任务按最初排队位置重派给真实 debian11 工作器",
+                     redispatch_job["attempts"] == 2
+                     and redispatch_job["claimed_by"] == "e2e-deb11"
+                     and redispatch_job["finish_reason"] == "result",
+                     f"attempts={redispatch_job['attempts']} owner={redispatch_job['claimed_by']}")
+        report.check("R1 其余试跑各只被认领 1 次，且归属对应环境工作器",
+                     sum(1 for a in attempts if a == 1) == 5
+                     and all(j["claimed_by"].endswith(j["profile"].replace("debian", ""))
+                             for j in r1done["jobs"] if j["id"] != ghost["job_id"]),
+                     f"attempts={attempts} owners={sorted({j['claimed_by'] for j in r1done['jobs']})}")
+
+        # ---- 迟到尝试防护（真实 HTTP）：旧凭证开工/回传必须 409，不改变已终态任务 ----
+        finished_job = job_of(r1done, V1, "debian12")
+        forged = {
+            "job_id": finished_job["id"], "round_id": rid1,
+            "candidate_id": V1, "profile": "debian12",
+            "worker_id": "e2e-deb12", "claim_token": "stale-token-000000",
+            "ok": True,
+            "counts": {"total": 9, "passed": 9, "failed": 0, "skipped": 0},
+            "failure_reasons": [],
+        }
+        try:
+            http("POST", f"{base}/api/worker/result", forged)
+            late_code = 200
+        except HttpError as exc:
+            late_code = exc.status
+        try:
+            http("POST", f"{base}/api/worker/start",
+                 {"job_id": finished_job["id"], "worker_id": "e2e-deb12",
+                  "claim_token": "stale-token-000000"})
+            late_start_code = 200
+        except HttpError as exc:
+            late_start_code = exc.status
+        _, after = http("GET", f"{base}/api/rounds/{rid1}")
+        after_job = next(j for j in after["round"]["jobs"] if j["id"] == finished_job["id"])
+        report.check("失效凭证的迟到开工/迟到结果被拒(409)，不改变已终态任务与判定",
+                     late_code == 409 and late_start_code == 409
+                     and after_job["status"] == "succeeded"
+                     and after_job["attempts"] == finished_job["attempts"]
+                     and after["round"]["verdicts"][V1]["state"] == "compatible",
+                     f"late_result={late_code} late_start={late_start_code} "
+                     f"status={after_job['status']} attempts={after_job['attempts']}")
 
         # ---- R3：排队中 PATCH 延迟（agent 轮询间隔 1s，立即改应成功）；终态后改被拒 ----
         _, created3 = http("POST", f"{base}/api/rounds", {"candidate_ids": [V3], "delays": {}})

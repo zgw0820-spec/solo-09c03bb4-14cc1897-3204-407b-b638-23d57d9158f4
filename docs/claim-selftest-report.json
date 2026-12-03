@@ -1,0 +1,102 @@
+{
+  "ok": true,
+  "history_rounds": 20000,
+  "latency_samples": [
+    {
+      "history_rounds": 0,
+      "empty_poll_ms": 1.798,
+      "claim_next_ms": 2.135,
+      "history_visits": 0
+    },
+    {
+      "history_rounds": 1000,
+      "empty_poll_ms": 1.804,
+      "claim_next_ms": 1.809,
+      "history_visits": 0
+    },
+    {
+      "history_rounds": 5000,
+      "empty_poll_ms": 1.719,
+      "claim_next_ms": 2.024,
+      "history_visits": 0
+    },
+    {
+      "history_rounds": 20000,
+      "empty_poll_ms": 1.808,
+      "claim_next_ms": 2.481,
+      "history_visits": 0
+    }
+  ],
+  "checks": [
+    {
+      "name": "空轮询耗时与历史轮次数量无关（历史遍历计数为 0）",
+      "ok": true,
+      "detail": "0→1.798ms; 1000→1.804ms; 5000→1.719ms; 20000→1.808ms"
+    },
+    {
+      "name": "20000 条历史下空轮询仍为低毫秒级（含 TestClient 自身开销）",
+      "ok": true,
+      "detail": "1.808 ms/次"
+    },
+    {
+      "name": "20000 条历史下领取下一项仍为低毫秒级",
+      "ok": true,
+      "detail": "2.481 ms"
+    },
+    {
+      "name": "长历史下各 profile 仍按创建顺序派发",
+      "ok": true,
+      "detail": "{'debian11': 4, 'debian12': 4}"
+    },
+    {
+      "name": "并发 8 次认领同一队列：3 个任务各只被领 1 次",
+      "ok": true,
+      "detail": "jids=['J-bad4b14e08', 'J-f062420c9d', 'J-468376ce95']"
+    },
+    {
+      "name": "租约到期且未用完次数：任务回到排队（仍保留原尝试次数）",
+      "ok": true,
+      "detail": "queued/1"
+    },
+    {
+      "name": "重派任务按其最初排队位置再次被认领（早于后建轮次）",
+      "ok": true,
+      "detail": "attempt=2 job=R-20261203-041048-d5bc newer=R-20261203-041049-3719"
+    },
+    {
+      "name": "失效租约的迟到开工与迟到结果均被拒(409)，任务仍归新尝试",
+      "ok": true,
+      "detail": "start=409 result=409"
+    },
+    {
+      "name": "新尝试正常完成后，旧尝试迟到结果仍被拒且不改写结果",
+      "ok": true,
+      "detail": "live=200 late=409"
+    },
+    {
+      "name": "3 次尝试均租约超时 → 任务记为失败并写明原因",
+      "ok": true,
+      "detail": "failed attempts=3"
+    },
+    {
+      "name": "次数用尽后不再参与认领，迟到结果被拒(409)",
+      "ok": true,
+      "detail": "idle=None late=409"
+    },
+    {
+      "name": "累试失败后该轮判定不兼容且下载锁定",
+      "ok": true,
+      "detail": "state=incompatible download=409"
+    },
+    {
+      "name": "长历史仍可列出/按轮次查询/出现在状态快照",
+      "ok": true,
+      "detail": "rounds=20000"
+    },
+    {
+      "name": "状态快照暴露领活队列参数（就绪/在租/租约/次数上限）",
+      "ok": true,
+      "detail": "{\"ready\": {\"debian11\": 0, \"debian12\": 0}, \"leased\": {\"debian11\": 0, \"debian12\": 0}, \"lease_timeout_seconds\": 240.0, \"max_attempts\": 3}"
+    }
+  ]
+}

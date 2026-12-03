@@ -120,15 +120,22 @@ def send_heartbeat(info: Dict[str, Any]) -> None:
 def handle_job(job: Dict[str, Any], info: Dict[str, Any]) -> None:
     job_id = job.get("job_id", "?")
     cid = (job.get("candidate") or {}).get("id", "?")
+    claim_token = job.get("claim_token", "")
     # 工作器自身的 CC 环境变量决定本机实际编译器（Compose 两个容器里都是 gcc，
     # 分别解析为 Debian 11 GCC10 / Debian 12 GCC12；本地自测可指向
     # 解包的 Debian11 GCC10 包装器）。任务载荷里的 cc 仅为清单默认值。
     if isinstance(job.get("candidate"), dict):
         job["candidate"]["cc"] = CC
     log(f"认领任务 {job_id} candidate={cid} profile={PROFILE} cc={CC} "
+        f"attempt={job.get('attempt', 1)}/{job.get('max_attempts', 3)} "
         f"delay={job.get('delay_seconds', 0)}s")
-    http_request("POST", "/api/worker/start",
-                 {"job_id": job_id, "worker_id": WORKER_ID}, retries=3)
+    # 开工与回传都带本次认领凭证；租约到期被重派后旧凭证作废，
+    # 本工作器的迟到请求会被网页拒绝，不会覆盖新尝试的进度/判定。
+    start_resp = http_request("POST", "/api/worker/start",
+                              {"job_id": job_id, "worker_id": WORKER_ID,
+                               "claim_token": claim_token}, retries=3)
+    if start_resp is None:
+        log(f"警告: 任务 {job_id} 开工被拒（租约可能已过期/被重派），仍尝试执行但结果可能被拒绝")
     try:
         result = runner.execute_trial(job, work_root=WORK_ROOT)
     except Exception as exc:  # noqa: BLE001 — 任何执行异常都要回传为失败结果
@@ -154,6 +161,7 @@ def handle_job(job: Dict[str, Any], info: Dict[str, Any]) -> None:
             "failure_reasons": [f"[{PROFILE}] 工作器执行异常: {exc}"],
         }
     result["worker_id"] = WORKER_ID
+    result["claim_token"] = claim_token
     # 附带工作器原生 OS 信息（容器内即 Debian 11/12 镜像本身；
     # 本地用外部 GCC 包装器代跑时，OS 仍为 agent 进程所在系统，GCC 以结果为准）
     result["os"] = info.get("os", {})
@@ -162,7 +170,8 @@ def handle_job(job: Dict[str, Any], info: Dict[str, Any]) -> None:
         f"samples={result.get('counts')} 耗时={result.get('duration_ms')}ms")
     resp = http_request("POST", "/api/worker/result", result, retries=8)
     if resp is None:
-        log(f"警告: 任务 {job_id} 结果回传失败，将依赖网页侧租约超时处理（结果仅在本容器日志中）")
+        log(f"警告: 任务 {job_id} 结果回传被拒或失败（租约过期后迟到结果不参与判定）；"
+            f"若为租约超时，网页侧会按尝试次数重新派发")
         log("结果摘要: " + json.dumps(result.get("failure_reasons", []), ensure_ascii=False))
 
 

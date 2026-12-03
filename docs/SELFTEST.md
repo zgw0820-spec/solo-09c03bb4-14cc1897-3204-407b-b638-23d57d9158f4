@@ -64,8 +64,9 @@ worker-deb11 容器 (debian:11, GCC 10.2)   worker-deb12 容器 (debian:12, GCC 
 - 沙箱本身是 Debian GNU/Linux 12 (bookworm) 容器，宿主 GCC `12.2.0-14+deb12u1`；
   **无 docker / docker-compose / podman / 套接字，无 sudo**；
 - 网络：PyPI 与 `deb.debian.org` 可达但较慢（约数十 KB/s），`registry-1.docker.io` 超时；
-- 已在 `/workspace/.venv` 安装 fastapi 0.115.6、uvicorn 0.34.0、pydantic 2.14.4、
-  httpx 0.28.1、pytest 8.3.4（`web/requirements.txt` 钉版为 fastapi 0.115.6 / uvicorn 0.34.0 / pydantic 2.10.4）。
+- Python 依赖安装在用户目录（`python3 -m pip install --user`；沙箱缺 python3-venv，
+  故无 `.venv`）：fastapi 0.115.6、uvicorn 0.34.0、pydantic 2.10.4、
+  httpx、pytest 9.2.0、PyYAML（`web/requirements.txt` 钉版为 fastapi 0.115.6 / uvicorn 0.34.0 / pydantic 2.10.4）。
 
 ### 4.2 真实 Debian 11 GCC10 工具链（无 root/Docker）
 
@@ -104,17 +105,19 @@ Debian 12 宿主 GCC12 侧（`/tmp/gsb-results/*-deb12.json`）：
 
 ### 4.4 API 测试
 
-`cd web && .venv/bin/python -m pytest tests/test_api.py -q` → **7 passed**。
+`cd web && python3 -m pytest tests/test_api.py -q` → **11 passed**。
 覆盖：健康/目录/源码哈希；建轮参数校验；完整轮次下载包内容（gzip/tar/VERIFIED）；
 **轮次隔离（R-A 通过不解锁新建 R-B 的下载，R-B 完成后才 200，R-A 旧包仍 200）**；
 同轮 V1 已兼容而 V2 仍 running 时 V1 可下载；单侧失败 409；
 延迟建轮带入/排队 PATCH/越界 422/终态 PATCH 409；串轮伪造结果 409、未知任务 404；
-工作器注册在线与非法 profile 400。
+工作器注册在线与非法 profile 400；
+**领活队列（历史 300 轮时访问历史次数 = 0）、并发认领唯一赢家、租约到期按原位置重派、
+尝试次数用尽记失败、失效租约迟到开工/迟到结果 409 且不改判定**。
 
-### 4.5 全链路 E2E（真实进程，26 项断言全过）
+### 4.5 全链路 E2E（真实进程，32 项断言全过）
 
-`.venv/bin/python scripts/e2e_smoke.py` → 退出码 0，
-结构化报告 `docs/e2e-report.json`（`"ok": true`，26/26），
+`python3 scripts/e2e_smoke.py` → 退出码 0，
+结构化报告 `docs/e2e-report.json`（`"ok": true`，32/32；其中含 1 次真实租约重派演练），
 进程日志 `docs/e2e-logs/worker-deb11.log`、`worker-deb12.log`。
 
 该脚本真实启动 uvicorn（127.0.0.1:8000）与两个 `worker/agent.py` 进程：
@@ -202,6 +205,49 @@ gw-inspect-v1-stable/VERIFIED.txt
 `docs/sample-verified-bundle.tar.gz`（仅作包格式样例；正式下载始终由
 `/api/rounds/{rid}/candidates/{cid}/download` 按轮次门禁实时生成）。
 
+### 4.8 领活队列优化（长历史下的领取 / 超时重派 / 迟到回传）
+
+需求：试跑历史越积越多时，空轮询和“领取下一项”的检查不能随已结束试跑数量增长；
+历史照常可查；各 Debian 版本仍按原队列顺序派发；租约到期后按最初排队位置重派、
+用完尝试次数记失败；一次尝试只能被一台工作器领到；失效租约的迟到开工/结果不影响
+进度、判定与下载资格。
+
+实现（`web/app/store.py`）：
+
+| 原实现 | 现实现 |
+|---|---|
+| 每次 claim 遍历所有轮次的所有 job（O(历史轮次)） | 每 profile 一个按“最初入队序号”排序的堆，只访问队头；空轮询/领取下一项 O(1)（`_queues`） |
+| 租约到期每次 claim 遍历所有轮次 | 只遍历“有租约”任务集合（`_leased`，与并发数相关），查询接口另做 1s 节流的到期处理 |
+| 按 `updated_ts` 重排回队（会插到队尾） | 重派沿用 `enqueue_seq`（最初排队位置） |
+| 结果只校验 round/profile/job | 每次认领签发随机 `claim_token`，start/result 必须 `job+worker+token` 全匹配；到期即作废旧凭证 |
+| `attempts >= 3` 才失败，但成功/失败结果可被任意后到结果覆盖 | 终态后仅接受同凭证的网络重试（幂等 200、不改写），其它一律 409 |
+| `job_id` 定位需遍历轮次 | `_job_index` 字典 O(1) |
+
+另外修复：秒级时间 + 4 位随机的轮次 id 在批量/自测创建时会撞号（曾出现 500 次建轮只剩 497），
+现在用局部循环保证 `round_id` 唯一。
+
+实测 `python3 scripts/claim_selftest.py --history 20000`（报告
+`docs/claim-selftest-report.json`，`"ok": true`，14/14）：
+
+| 历史轮次 | 空轮询 (ms/次) | 领取下一项 (ms) | 历史遍历次数 |
+|---|---|---|---|
+| 0 | 2.16 | 3.09 | 0 |
+| 1000 | 1.77 | 2.12 | 0 |
+| 5000 | 1.55 | 2.10 | 0 |
+| 20000 | 1.59 | 1.79 | 0 |
+
+（ms 含 TestClient 自身 HTTP 开销；历史遍历次数由被计数的 `store.rounds` 代理统计，
+领活路径为 0，证明不扫描历史。此前的实现同规模下单次空轮询约 3ms 且随历史线性增长。）
+
+同样在该脚本中实测通过：20k 历史下两 profile 仍按创建顺序派发；8 线程并发认领 3 个任务、
+3 个任务各只有一个赢家；租约 0.05s 到期后任务回到排队、重派早于后建轮次且 `attempt=2`；
+旧凭证迟到 start/result 均 409；3 次尝试耗尽后任务 `failed`（`finish_reason=lease_timeout`）、
+不再被认领、迟到结果 409，该轮判定 `incompatible` 且下载 409；20k 历史仍可列表/按轮次查询/进快照。
+
+真实进程 E2E 也新增租约演练（`web` 以 `LEASE_TIMEOUT_SECONDS=6` 启动）：
+先用脚本顶替 debian11 工作器领走 R1 首笔任务且不回传 → 6s 后其迟到结果 409 →
+真实 debian11 agent 接手重派任务（日志 `attempt=2/3`）并跑完，R1 六项终态、判定与下载门禁不变。
+
 ## 5. 未能在本沙箱完成的事项（如实说明）
 
 1. **没有实际执行 `docker compose up --build`**：本沙箱无 Docker CLI、无 `/var/run/docker.sock`、
@@ -221,14 +267,17 @@ gw-inspect-v1-stable/VERIFIED.txt
 ## 6. 复现实验命令
 
 ```bash
-# 一次性自测（pytest + 双侧矩阵；自动发现 /tmp/gsb-dl/deb11-root/deb11-gcc）
+# 一次性自测（pytest + 领活自测 + 双侧矩阵；自动发现 /tmp/gsb-dl/deb11-root/deb11-gcc）
 bash /workspace/scripts/selfcheck.sh
+
+# 仅跑长历史领活/租约自测（默认 20000 轮历史，可 --history 调整）
+python3 /workspace/scripts/claim_selftest.py
 
 # 若尚无 Debian11 工具链：
 python3 /workspace/scripts/fetch_deb11_toolchain.py
 
-# 全链路 E2E（约 1–2 分钟，自动起停服务/工作器）
-/workspace/.venv/bin/python /workspace/scripts/e2e_smoke.py
+# 全链路 E2E（约 1–2 分钟，自动起停服务/工作器，含租约重派演练）
+python3 /workspace/scripts/e2e_smoke.py
 
 # Docker 交付路径（在有 Docker 的环境）
 cd /workspace && docker compose up --build   # 然后访问 http://localhost:8000

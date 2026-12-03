@@ -228,6 +228,11 @@ code, .mono { font-family: var(--mono); font-size: .92em; }
 .trial-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .trial-meta { font-size: 11.5px; color: var(--ink-3); font-family: var(--mono); }
 .trial-delay-tag { font-size: 11px; color: var(--amber); font-weight: 700; }
+.trial-lease { color: var(--red); }
+.trial-owner { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+.trial-owner code { font-family: var(--mono); font-size: 11px; color: var(--ink-2); }
+.trial-attempts { margin-left: 2px; }
+
 .reason-box {
   background: var(--red-soft); border: 1px solid #fecaca; color: #7f1d1d;
   border-radius: 8px; padding: 8px 10px; font-size: 12px;
